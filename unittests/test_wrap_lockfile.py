@@ -589,6 +589,54 @@ class TestLockOfDeadProcess(unittest.TestCase):
         self.assertEqual(out[1:], ['acquired'], out)
 
 
+@unittest.skipUnless(HAVE_FCNTL, "fcntl not available")
+class TestFcntlUnlinkRace(unittest.TestCase):
+    """The `.lock` file is removed on release: a waiter that locked the
+    removed file must not hold the lock together with a newcomer, that
+    creates a new `.lock` file (a `flock` lock belongs to an inode)."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.target = os.path.join(self.test_dir, 'target')
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_no_two_holders(self):
+        holders = []
+        guard = threading.Lock()
+        acquired = threading.Event()
+        release = threading.Event()
+        def waiter():
+            with FcntlFileLock(self.target):
+                with guard:
+                    holders.append('waiter')
+                acquired.set()
+                release.wait(10)
+                with guard:
+                    holders.remove('waiter')
+        first = FcntlFileLock(self.target)
+        first.__enter__()
+        t = threading.Thread(target=waiter)
+        t.start()
+        # let the waiter open the `.lock` file and block in flock
+        time.sleep(0.3)
+        first.__exit__(None, None, None)
+        self.assertTrue(acquired.wait(10))
+        newcomer_got_it = False
+        try:
+            with FcntlFileLock(self.target, timeout=0.3):
+                with guard:
+                    newcomer_got_it = bool(holders)
+        except LockTimeout:
+            pass
+        finally:
+            release.set()
+            t.join(10)
+        self.assertFalse(newcomer_got_it, 'two processes held the lock at the same time')
+        self.assertFalse(os.path.exists(self.target + '.lock'))
+
+
 class TestAtomicWriteNoLock(unittest.TestCase):
     """Test the atomic_write_no_lock context manager."""
 

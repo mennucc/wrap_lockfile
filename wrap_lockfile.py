@@ -124,13 +124,8 @@ if HAVE_FCNTL:
             self.timeout = timeout
             self.fd = None
 
-        def __enter__(self):
-            """Acquire the lock."""
-            # Create/open lock file
-            self.fd = open(self.lockfile, 'w')
-
-            start_time = time.time()
-
+        def _flock(self, start_time):
+            """Lock `self.fd`, waiting at most until `self.timeout` from `start_time`."""
             if self.timeout is None:
                 # Wait indefinitely for lock
                 try:
@@ -142,36 +137,68 @@ if HAVE_FCNTL:
                         raise AlreadyLocked("File is already locked: %s" % self.filename)
                     else:
                         raise LockFailed("Failed to acquire lock: %s" % e)
-            else:
-                # Try to acquire lock with timeout
-                while True:
-                    try:
-                        # Try non-blocking lock
-                        fcntl.flock(self.fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break  # Lock acquired
-                    except IOError as e:
-                        if e.errno in (errno.EWOULDBLOCK, errno.EACCES):
-                            # Lock is held by someone else
-                            elapsed = time.time() - start_time
-                            if elapsed >= self.timeout:
-                                self.fd.close()
-                                self.fd = None
-                                raise LockTimeout(
-                                    "Timeout waiting for lock on %s after %.1f seconds"
-                                    % (self.filename, elapsed)
-                                )
-                            # Wait a bit and retry
-                            time.sleep(0.01)
-                        else:
-                            self.fd.close()
-                            self.fd = None
-                            raise LockFailed("Failed to acquire lock: %s" % e)
+                return
+            # Try to acquire lock with timeout
+            while True:
+                try:
+                    # Try non-blocking lock
+                    fcntl.flock(self.fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return  # Lock acquired
+                except IOError as e:
+                    if e.errno in (errno.EWOULDBLOCK, errno.EACCES):
+                        # Lock is held by someone else
+                        self._check_timeout(start_time)
+                        # Wait a bit and retry
+                        time.sleep(0.01)
+                    else:
+                        self.fd.close()
+                        self.fd = None
+                        raise LockFailed("Failed to acquire lock: %s" % e)
 
-            return self
+        def _check_timeout(self, start_time):
+            elapsed = time.time() - start_time
+            if self.timeout is not None and elapsed >= self.timeout:
+                if self.fd:
+                    self.fd.close()
+                    self.fd = None
+                raise LockTimeout(
+                    "Timeout waiting for lock on %s after %.1f seconds"
+                    % (self.filename, elapsed)
+                )
+
+        def __enter__(self):
+            """Acquire the lock."""
+            start_time = time.time()
+            while True:
+                # Create/open lock file
+                self.fd = open(self.lockfile, 'w')
+                self._flock(start_time)
+                # The holder removes the `.lock` file when it releases the lock
+                # (see `__exit__`): if we locked a file that was removed (or
+                # replaced) meanwhile, we do not hold the lock of the current
+                # `.lock` file, that another process may lock: retry.
+                fst = os.fstat(self.fd.fileno())
+                try:
+                    st = os.stat(self.lockfile)
+                    same = (st.st_dev, st.st_ino) == (fst.st_dev, fst.st_ino)
+                except FileNotFoundError:
+                    same = False
+                if same:
+                    return self
+                self.fd.close()
+                self.fd = None
+                self._check_timeout(start_time)
 
         def __exit__(self, exc_type, exc_val, exc_tb):
             """Release the lock."""
             if self.fd:
+                try:
+                    # Remove the lock file while still holding the lock:
+                    # a waiter that then locks the removed file will notice
+                    # it (see `__enter__`) and retry
+                    os.unlink(self.lockfile)
+                except Exception:
+                    pass  # Ignore errors during cleanup
                 try:
                     fcntl.flock(self.fd.fileno(), fcntl.LOCK_UN)
                 except Exception:
@@ -179,11 +206,6 @@ if HAVE_FCNTL:
                 finally:
                     self.fd.close()
                     self.fd = None
-                    # Clean up lock file
-                    try:
-                        os.unlink(self.lockfile)
-                    except Exception:
-                        pass  # Ignore errors during cleanup
 
             return False  # Don't suppress exceptions
 

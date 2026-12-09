@@ -428,6 +428,12 @@ def open_modes_behaviour(mode):
 
 #################################### atomic calls
 
+def _resolve_target(filename):
+    """ the file that `filename` refers to, following all the symlinks
+    (also a chain of them, and symlinks in the directories): writing it keeps
+    the symlinks; the target need not exist (a dangling symlink) """
+    return os.path.realpath(os.path.abspath(filename))
+
 def atomic_write_content_with_lock(filepath, content, use_lock=True, timeout=None, temp_suffix='.tmp'):
     """
     Atomically write content to a file with optional locking.
@@ -465,14 +471,8 @@ def atomic_write_content_with_lock(filepath, content, use_lock=True, timeout=Non
     if os.path.exists(filepath) and not os.path.isfile(filepath):
         raise RuntimeError('Works only on files, not %r' % filepath)
 
-    target_name = filepath
-
-    if os.path.islink(filepath):
-        readlink = os.readlink(filepath)
-        if os.path.isabs(readlink):
-            target_name = readlink
-        else:
-            target_name = os.path.join(os.path.dirname(filepath), readlink)
+    # the file at the end of the chain of symlinks (if any): the symlinks are kept
+    target_name = _resolve_target(filepath)
 
     def _write_and_rename():
         """Inner function that performs the actual write and rename."""
@@ -584,14 +584,8 @@ class atomic_write_no_lock(object):
                 self.filename,
             )
 
-        # Handle symlinks - resolve the target but preserve the symlink
-        self.target_name = self.filename
-        if os.path.islink(self.filename):
-            readlink = os.readlink(self.filename)
-            if os.path.isabs(readlink):
-                self.target_name = readlink
-            else:
-                self.target_name = os.path.join(os.path.dirname(self.filename), readlink)
+        # Handle symlinks - resolve the target but preserve the symlinks
+        self.target_name = _resolve_target(self.filename)
 
 
         if os.path.exists(self.target_name):
@@ -732,14 +726,8 @@ class atomic_write_lock(atomic_write_no_lock):
         """Acquire lock and create temporary file for writing."""
         # First, acquire the lock using mylockfile. Lock the resolved target so
         # aliases and read-only symlink parents behave consistently.
-        lock_target = self.filename
-        if os.path.islink(lock_target):
-            readlink = os.readlink(lock_target)
-            if os.path.isabs(readlink):
-                lock_target = readlink
-            else:
-                lock_target = os.path.join(os.path.dirname(lock_target), readlink)
-        self._lock = mylockfile(os.path.abspath(lock_target), timeout=self.lock_timeout)
+        lock_target = _resolve_target(self.filename)
+        self._lock = mylockfile(lock_target, timeout=self.lock_timeout)
         self._lock.__enter__()
 
         try:

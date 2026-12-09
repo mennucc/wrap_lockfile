@@ -745,7 +745,8 @@ class TestAtomicWriteNoLock(unittest.TestCase):
             # Check that temp file is created in the subdirectory, not parent
             temp_filename = f.name
             temp_files_found.append(temp_filename)
-            self.assertTrue(temp_filename.startswith(subdir),
+            # (the real directory: e.g. on macOS the temporary dir is under a symlink)
+            self.assertTrue(temp_filename.startswith(os.path.realpath(subdir)),
                           f"Temp file {temp_filename} should be in {subdir}")
             f.write('updated content')
 
@@ -1056,7 +1057,8 @@ class TestAtomicWriteLock(unittest.TestCase):
         with atomic_write_lock(symlink_path) as f:
             # Check that temp file is created in the subdirectory, not parent
             temp_filename = f.name
-            self.assertTrue(temp_filename.startswith(subdir),
+            # (the real directory: e.g. on macOS the temporary dir is under a symlink)
+            self.assertTrue(temp_filename.startswith(os.path.realpath(subdir)),
                           f"Temp file {temp_filename} should be in {subdir}")
             f.write('updated with lock')
 
@@ -1302,6 +1304,48 @@ class TestModeBehavior(unittest.TestCase):
             with self.subTest(mode=mode):
                 with self.assertRaises(ValueError):
                     open_modes_behaviour(mode)
+
+
+@unittest.skipIf(sys.platform.startswith('win'), "Symlink test requires Unix-like system")
+class TestSymlinkChain(unittest.TestCase):
+    """Writing through a chain of symlinks (link1 -> link2 -> real) writes
+    `real`, and keeps both links (only one level was resolved: `link2` was
+    replaced by a regular file, and `real` was not changed)."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.real = os.path.join(self.test_dir, 'sub', 'real')
+        os.mkdir(os.path.dirname(self.real))
+        with open(self.real, 'w') as f:
+            f.write('old')
+        self.link2 = os.path.join(self.test_dir, 'link2')
+        os.symlink(os.path.join('sub', 'real'), self.link2)
+        self.link1 = os.path.join(self.test_dir, 'link1')
+        os.symlink('link2', self.link1)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _check(self):
+        self.assertTrue(os.path.islink(self.link1))
+        self.assertTrue(os.path.islink(self.link2), 'the inner symlink was replaced')
+        with open(self.real) as f:
+            self.assertEqual(f.read(), 'new')
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.real))), ['real'])
+
+    def test_atomic_write_lock(self):
+        with atomic_write_lock(self.link1) as f:
+            f.write('new')
+        self._check()
+
+    def test_atomic_write_no_lock(self):
+        with atomic_write_no_lock(self.link1) as f:
+            f.write('new')
+        self._check()
+
+    def test_atomic_write_content_with_lock(self):
+        atomic_write_content_with_lock(self.link1, 'new')
+        self._check()
 
 
 @unittest.skipUnless(HAVE_FCNTL and hasattr(os, 'fork'), 'needs fcntl and fork')

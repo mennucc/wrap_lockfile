@@ -428,6 +428,25 @@ def open_modes_behaviour(mode):
 
 #################################### atomic calls
 
+def _current_umask():
+    """ the umask of this process; on Linux read from /proc, since `os.umask()`
+    changes it (for a moment, but for all the threads) """
+    try:
+        with open('/proc/self/status') as f:
+            for line in f:
+                if line.startswith('Umask:'):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+def _new_file_mode():
+    """ the mode that `open()` gives to a new file; the temporary files are
+    created 0600, the files written here must not """
+    return 0o666 & ~_current_umask()
+
 def _resolve_target(filename):
     """ the file that `filename` refers to, following all the symlinks
     (also a chain of them, and symlinks in the directories): writing it keeps
@@ -505,6 +524,9 @@ def atomic_write_content_with_lock(filepath, content, use_lock=True, timeout=Non
                 except (OSError, IOError) as E:
                     # If permission copy fails, continue anyway
                     logger.error(f'Could not preserve permission {st_mode} for {target_name} : {E}')
+            else:
+                # a new file: the mode that `open()` would give
+                os.chmod(temp_file, _new_file_mode())
 
             # Atomic replace keeps the write single-step across platforms
             os.replace(temp_file, target_name)
@@ -682,6 +704,9 @@ class atomic_write_no_lock(object):
                 except (OSError, IOError) as E:
                     # If permission copy fails, continue anyway
                     logger.error(f'Could not preserve permission {st_mode} for {self.target_name} : {E}')
+            else:
+                # a new file: the mode that `open()` would give
+                os.chmod(self._temp_filename, _new_file_mode())
 
             # Move the temp file to the destination (preserves symlink if filename was a symlink)
             os.replace(self._temp_filename, self.target_name)

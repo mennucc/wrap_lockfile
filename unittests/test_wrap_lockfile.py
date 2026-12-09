@@ -1423,5 +1423,54 @@ class TestLockAcrossFork(unittest.TestCase):
             self.assertFalse(other_got_it, 'the child released the lock of its parent')
 
 
+@unittest.skipIf(sys.platform.startswith('win'), "File permissions test requires Unix-like system")
+class TestNewFileMode(unittest.TestCase):
+    """A new file gets the mode that `open()` would give (0666 & ~umask),
+    not the 0600 of the temporary file (W3)."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.old_umask = os.umask(0o022)
+
+    def tearDown(self):
+        os.umask(self.old_umask)
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _expected(self, umask):
+        os.umask(umask)
+        p = os.path.join(self.test_dir, 'by_open_%o' % umask)
+        with open(p, 'w') as f:
+            f.write('x')
+        return os.stat(p).st_mode & 0o777
+
+    def _check(self, write):
+        import stat
+        for umask in (0o022, 0o077, 0o002):
+            with self.subTest(umask='%o' % umask):
+                expected = self._expected(umask)
+                p = os.path.join(self.test_dir, 'new_%o' % umask)
+                write(p)
+                self.assertEqual(oct(os.stat(p).st_mode & 0o777), oct(expected))
+                # an existing file keeps its mode
+                os.chmod(p, 0o640)
+                write(p)
+                self.assertEqual(oct(os.stat(p).st_mode & 0o777), oct(0o640))
+
+    def test_atomic_write_lock(self):
+        def write(p):
+            with atomic_write_lock(p) as f:
+                f.write('new')
+        self._check(write)
+
+    def test_atomic_write_no_lock(self):
+        def write(p):
+            with atomic_write_no_lock(p) as f:
+                f.write('new')
+        self._check(write)
+
+    def test_atomic_write_content_with_lock(self):
+        self._check(lambda p: atomic_write_content_with_lock(p, 'new'))
+
+
 if __name__ == '__main__':
     unittest.main()

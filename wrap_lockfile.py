@@ -101,6 +101,25 @@ except ImportError:
 if HAVE_FCNTL:
     import time
 
+    # the files of the locks held by this process: a `flock` lock belongs to
+    # the open file description, that a forked child shares; the child closes
+    # its copy, so that the lock stays with the process that took it (else a
+    # long lived child, e.g. a job of a server, keeps the lock of the server
+    # after the server died)
+    _held_lock_files = set()
+
+    def _close_inherited_locks():
+        for f in list(_held_lock_files):
+            try:
+                # closing a copy does not release the lock of the parent
+                f.close()
+            except Exception:
+                pass
+        _held_lock_files.clear()
+
+    if hasattr(os, 'register_at_fork'):
+        os.register_at_fork(after_in_child=_close_inherited_locks)
+
     class FcntlFileLock(local):
         """
         File locking implementation using fcntl.flock.
@@ -123,6 +142,7 @@ if HAVE_FCNTL:
             self.lockfile = filename + '.lock'
             self.timeout = timeout
             self.fd = None
+            self.pid = None
 
         def _flock(self, start_time):
             """Lock `self.fd`, waiting at most until `self.timeout` from `start_time`."""
@@ -184,6 +204,8 @@ if HAVE_FCNTL:
                 except FileNotFoundError:
                     same = False
                 if same:
+                    self.pid = os.getpid()
+                    _held_lock_files.add(self.fd)
                     return self
                 self.fd.close()
                 self.fd = None
@@ -191,7 +213,13 @@ if HAVE_FCNTL:
 
         def __exit__(self, exc_type, exc_val, exc_tb):
             """Release the lock."""
+            if self.fd and self.pid != os.getpid():
+                # a forked child: the lock is of the parent, that keeps it
+                # (the child copy of the file was closed at fork)
+                self.fd = None
+                return False
             if self.fd:
+                _held_lock_files.discard(self.fd)
                 try:
                     # Remove the lock file while still holding the lock:
                     # a waiter that then locks the removed file will notice

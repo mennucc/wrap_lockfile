@@ -1304,5 +1304,80 @@ class TestModeBehavior(unittest.TestCase):
                     open_modes_behaviour(mode)
 
 
+@unittest.skipUnless(HAVE_FCNTL and hasattr(os, 'fork'), 'needs fcntl and fork')
+class TestLockAcrossFork(unittest.TestCase):
+    """A `flock` lock belongs to the open file description, that a forked
+    child shares: the lock must stay with the process that took it."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.target = os.path.join(self.test_dir, 'target')
+        self.children = []
+
+    def tearDown(self):
+        import signal
+        for pid in self.children:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except (ProcessLookupError, ChildProcessError):
+                pass
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_holder_dies_child_alive(self):
+        """The holder dies (e.g. `kill -9` of the coldoc_tasks server) while
+        a child forked meanwhile is alive: the lock is free."""
+        r, w = os.pipe()
+        holder = os.fork()
+        if holder == 0:
+            # the holder: take the lock, fork a long lived child, die
+            try:
+                os.close(r)
+                lock = FcntlFileLock(self.target)
+                lock.__enter__()
+                child = os.fork()
+                if child == 0:
+                    time.sleep(10)
+                    os._exit(0)
+                os.write(w, str(child).encode())
+            finally:
+                os._exit(0)
+        os.close(w)
+        child = int(os.read(r, 100))
+        os.close(r)
+        self.children.append(child)
+        os.waitpid(holder, 0)
+        got_it = False
+        try:
+            with FcntlFileLock(self.target, timeout=1):
+                got_it = True
+        except LockTimeout:
+            pass
+        self.assertTrue(got_it, 'the lock of a dead process is held by its forked child')
+
+    def test_child_leaves_the_with(self):
+        """A forked child that leaves the `with` block (runs `__exit__`)
+        does not release the lock of its parent, nor remove the `.lock` file."""
+        lock = FcntlFileLock(self.target)
+        with lock:
+            child = os.fork()
+            if child == 0:
+                try:
+                    lock.__exit__(None, None, None)
+                finally:
+                    os._exit(0)
+            self.children.append(child)
+            os.waitpid(child, 0)
+            self.children.remove(child)
+            self.assertTrue(os.path.exists(self.target + '.lock'), 'the child removed the `.lock` file')
+            other_got_it = False
+            try:
+                with FcntlFileLock(self.target, timeout=0.3):
+                    other_got_it = True
+            except LockTimeout:
+                pass
+            self.assertFalse(other_got_it, 'the child released the lock of its parent')
+
+
 if __name__ == '__main__':
     unittest.main()

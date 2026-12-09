@@ -507,6 +507,88 @@ class TestMyLockfileInterface(unittest.TestCase):
                 os.unlink(tmp_path)
 
 
+_FAKE_LOCKFILE_MODULE = '''
+"a fake `lockfile` library: like LinkLockFile, a lock of a dead process stays"
+import os, time
+class LockTimeout(Exception): pass
+class AlreadyLocked(Exception): pass
+class LockFailed(Exception): pass
+class FileLock:
+    def __init__(self, path, timeout=None):
+        self.lock_file = path + '.lock'
+        self.timeout = timeout
+    def __enter__(self):
+        start = time.time()
+        while True:
+            try:
+                os.close(os.open(self.lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return self
+            except FileExistsError:
+                if self.timeout is not None and time.time() - start >= self.timeout:
+                    raise LockTimeout(self.lock_file)
+                time.sleep(0.01)
+    def __exit__(self, *k):
+        os.unlink(self.lock_file)
+'''
+
+_DIE_HOLDING_LOCK = '''
+import os, sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+from wrap_lockfile import mylockfile
+lock = mylockfile(sys.argv[3])
+lock.__enter__()
+# the process dies while holding the lock (killed by Apache, a reboot...)
+os._exit(0)
+'''
+
+_TRY_LOCK = '''
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+import wrap_lockfile
+print(wrap_lockfile.mylockfile.__name__)
+try:
+    with wrap_lockfile.mylockfile(sys.argv[3], timeout=1):
+        print('acquired')
+except wrap_lockfile.mylockfile_exceptions as E:
+    print('timeout', type(E).__name__)
+'''
+
+
+@unittest.skipUnless(HAVE_FCNTL, "fcntl not available")
+class TestLockOfDeadProcess(unittest.TestCase):
+    """The lock of a process that died is not held any more, even if
+    the `lockfile` library is installed (on the EDB portal its stale
+    `.lock` blocked the autostart of coldoc_tasks for weeks)."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.fake_dir = os.path.join(self.test_dir, 'fake_lib')
+        os.mkdir(self.fake_dir)
+        with open(os.path.join(self.fake_dir, 'lockfile.py'), 'w') as f:
+            f.write(_FAKE_LOCKFILE_MODULE)
+        self.target = os.path.join(self.test_dir, 'target')
+        self.srcdir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _run(self, script):
+        import subprocess
+        p = subprocess.run([sys.executable, '-c', script, self.fake_dir, self.srcdir, self.target],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.split()
+
+    def test_flock_is_preferred_to_lockfile(self):
+        out = self._run(_TRY_LOCK)
+        self.assertEqual(out[0], 'FcntlFileLock')
+
+    def test_lock_of_dead_process(self):
+        self._run(_DIE_HOLDING_LOCK)
+        out = self._run(_TRY_LOCK)
+        self.assertEqual(out[1:], ['acquired'], out)
+
+
 class TestAtomicWriteNoLock(unittest.TestCase):
     """Test the atomic_write_no_lock context manager."""
 

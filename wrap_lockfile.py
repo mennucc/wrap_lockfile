@@ -2,9 +2,11 @@
 File locking utilities with fallback implementations.
 
 Provides a unified interface for file locking that:
-1. First tries to use the 'lockfile' library if available
-2. Falls back to fcntl.flock-based implementation on Unix systems
-3. Falls back to no-op context manager if neither is available
+1. On Unix uses an fcntl.flock-based implementation (released by the
+   kernel if the process dies)
+2. Otherwise uses the 'lockfile' library if available
+3. On Windows falls back to msvcrt.locking
+4. Falls back to no-op context manager if none is available
 """
 
 import os
@@ -286,22 +288,27 @@ if msvcrt and sys.platform.startswith('win'):
 
 ######################################### chose implementation
 
-if lockfile is None:
-    # No lockfile library available, use platform-specific fallback
-    if msvcrt and sys.platform.startswith('win'):
-        # Use Windows-specific msvcrt implementation
-        mylockfile = msvcrtFileLock
-        myLockTimeout = LockTimeout
-        mylockfile_exceptions = (LockTimeout, AlreadyLocked, LockFailed)
-    elif HAVE_FCNTL:
-        # Use Unix/Linux fcntl-based implementation
-        mylockfile = FcntlFileLock
-        myLockTimeout = LockTimeout
-        mylockfile_exceptions = (LockTimeout, AlreadyLocked, LockFailed)
-    else:
-        # No locking available - keep no-op implementation
-        # mylockfile, myLockTimeout, mylockfile_exceptions already set above
-        pass
+# On Unix prefer `flock`, also when the `lockfile` library is installed:
+# the kernel releases a `flock` lock when its process dies, while the
+# `lockfile.FileLock` (`LinkLockFile`) of a dead process stays forever
+# and every later attempt times out.
+if HAVE_FCNTL:
+    # Use Unix/Linux fcntl-based implementation
+    mylockfile = FcntlFileLock
+    myLockTimeout = LockTimeout
+    mylockfile_exceptions = (LockTimeout, AlreadyLocked, LockFailed)
+elif lockfile is not None:
+    # keep the `lockfile` library, chosen above
+    pass
+elif msvcrt and sys.platform.startswith('win'):
+    # Use Windows-specific msvcrt implementation
+    mylockfile = msvcrtFileLock
+    myLockTimeout = LockTimeout
+    mylockfile_exceptions = (LockTimeout, AlreadyLocked, LockFailed)
+else:
+    # No locking available - keep no-op implementation
+    # mylockfile, myLockTimeout, mylockfile_exceptions already set above
+    pass
 
 ########################################## file mode for opening
 class ModeBehavior:

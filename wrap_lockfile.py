@@ -430,14 +430,15 @@ def open_modes_behaviour(mode):
 
 def _current_umask():
     """ the umask of this process; on Linux read from /proc, since `os.umask()`
-    changes it (for a moment, but for all the threads) """
-    try:
-        with open('/proc/self/status') as f:
-            for line in f:
-                if line.startswith('Umask:'):
-                    return int(line.split()[1], 8)
-    except (OSError, ValueError, IndexError):
-        pass
+    changes it (for a moment, but for all the threads); elsewhere with `os.umask()` """
+    if sys.platform.startswith('linux'):
+        try:
+            with open('/proc/self/status') as f:
+                for line in f:
+                    if line.startswith('Umask:'):
+                        return int(line.split()[1], 8)
+        except (OSError, ValueError, IndexError):
+            pass
     mask = os.umask(0o022)
     os.umask(mask)
     return mask

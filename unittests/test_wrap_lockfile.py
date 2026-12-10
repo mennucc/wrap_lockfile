@@ -1456,6 +1456,26 @@ class TestNewFileMode(unittest.TestCase):
                 write(p)
                 self.assertEqual(oct(os.stat(p).st_mode & 0o777), oct(0o640))
 
+    def test_proc_read_only_on_linux(self):
+        """the umask is read from /proc only on Linux; elsewhere with os.umask()"""
+        import builtins
+        from unittest import mock
+        import wrap_lockfile
+        real_open = builtins.open
+        def no_proc_open(path, *a, **k):
+            if str(path).startswith('/proc/'):
+                raise AssertionError('opened %r' % (path,))
+            return real_open(path, *a, **k)
+        os.umask(0o027)
+        for platform in ('darwin', 'win32', 'freebsd14'):
+            with self.subTest(platform=platform), \
+                 mock.patch.object(wrap_lockfile.sys, 'platform', platform), \
+                 mock.patch('builtins.open', no_proc_open):
+                self.assertEqual(oct(wrap_lockfile._current_umask()), oct(0o027))
+        if os.path.exists('/proc/self/status'):
+            with mock.patch.object(wrap_lockfile.os, 'umask', side_effect=AssertionError('os.umask called')):
+                self.assertEqual(oct(wrap_lockfile._current_umask()), oct(0o027))
+
     def test_atomic_write_lock(self):
         def write(p):
             with atomic_write_lock(p) as f:
